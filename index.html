@@ -1,0 +1,229 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>3D Craft Cross-Key Edition</title>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <style>
+        body { margin: 0; overflow: hidden; background: #87CEEB; touch-action: none; font-family: sans-serif; }
+        #crosshair {
+            position: fixed; top: 40%; left: 50%; width: 10px; height: 10px;
+            border: 2px solid white; border-radius: 50%; transform: translate(-50%, -50%);
+            pointer-events: none; z-index: 10;
+        }
+        /* 十字キー UI */
+        #controls {
+            position: fixed; bottom: 30px; left: 30px; width: 150px; height: 150px; z-index: 40;
+        }
+        .btn {
+            position: absolute; width: 50px; height: 50px; background: rgba(255,255,255,0.3);
+            border: 1px solid white; border-radius: 5px; display: flex; align-items: center; justify-content: center;
+            color: white; font-weight: bold; -webkit-user-select: none;
+        }
+        #btn-up { top: 0; left: 50px; }
+        #btn-down { bottom: 0; left: 50px; }
+        #btn-left { top: 50px; left: 0; }
+        #btn-right { top: 50px; right: 0; }
+        
+        #jump-btn {
+            position: fixed; bottom: 80px; right: 40px; width: 70px; height: 70px;
+            background: rgba(255,255,255,0.3); border: 2px solid white; border-radius: 50%;
+            color: white; font-weight: bold; z-index: 40; display: flex; align-items: center; justify-content: center;
+        }
+        .inv {
+            position: fixed; bottom: 15px; left: 50%; transform: translateX(-50%);
+            display: flex; gap: 5px; z-index: 30; background: rgba(0,0,0,0.5); padding: 5px; border-radius: 5px;
+        }
+        .slot { width: 40px; height: 40px; border: 2px solid #333; }
+        .selected { border-color: yellow; }
+        canvas.preview { width: 100%; height: 100%; image-rendering: pixelated; }
+    </style>
+</head>
+<body>
+    <div id="crosshair"></div>
+    <div id="controls">
+        <div id="btn-up" class="btn">↑</div>
+        <div id="btn-left" class="btn">←</div>
+        <div id="btn-right" class="btn">→</div>
+        <div id="btn-down" class="btn">↓</div>
+    </div>
+    <div id="jump-btn">JUMP</div>
+    <div id="inventory" class="inv"></div>
+
+<script>
+let scene, camera, renderer, raycaster;
+let blocks = [];
+let yaw = 0, pitch = 0;
+let py = 15, vy = 0, isGrounded = false;
+let selectedIdx = 0;
+let moveState = { forward: 0, back: 0, left: 0, right: 0 };
+let lookTouchId = null, lastLookPos = { x: 0, y: 0 };
+
+const blockTypes = [
+    { name: '草', base: '#55a02e', noise: '#468325' },
+    { name: '土', base: '#8B4513', noise: '#5D2E0A' },
+    { name: '石', base: '#808080', noise: '#606060' },
+    { name: 'TNT', base: '#ff4444', noise: '#cc0000', special: 'tnt' }
+];
+
+function createTex(b, n) {
+    const c = document.createElement('canvas'); c.width=8; c.height=8;
+    const ctx = c.getContext('2d'); ctx.fillStyle=b; ctx.fillRect(0,0,8,8);
+    ctx.fillStyle=n; for(let i=0;i<6;i++) ctx.fillRect(Math.random()*8,Math.random()*8,1,1);
+    const t = new THREE.CanvasTexture(c); t.magFilter = t.minFilter = THREE.NearestFilter;
+    return { t, c };
+}
+
+const mats = blockTypes.map(t => {
+    const res = createTex(t.base, t.noise);
+    t.canvas = res.c;
+    return new THREE.MeshLambertMaterial({ map: res.t });
+});
+
+function init() {
+    scene = new THREE.Scene(); scene.background = new THREE.Color(0x87CEEB);
+    camera = new THREE.PerspectiveCamera(70, window.innerWidth/window.innerHeight, 0.1, 150);
+    camera.rotation.order = 'YXZ';
+    renderer = new THREE.WebGLRenderer({ antialias: false });
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    document.body.appendChild(renderer.domElement);
+    raycaster = new THREE.Raycaster();
+    
+    scene.add(new THREE.AmbientLight(0xcccccc));
+    const d = new THREE.DirectionalLight(0xffffff, 0.4); d.position.set(5,10,5); scene.add(d);
+
+    // インベントリUI
+    const inv = document.getElementById('inventory');
+    blockTypes.forEach((t, i) => {
+        const s = document.createElement('div'); s.className = `slot ${i===0?'selected':''}`;
+        s.onclick = (e) => { e.stopPropagation(); selectedIdx = i; document.querySelectorAll('.slot').forEach((el, idx)=>el.classList.toggle('selected', idx===i)); };
+        t.canvas.className = 'preview'; s.appendChild(t.canvas); inv.appendChild(s);
+    });
+
+    // ワールドを広く！(25x25 = 625列)
+    const geo = new THREE.BoxGeometry(1,1,1);
+    for(let x=-12; x<=12; x++) {
+        for(let z=-12; z<=12; z++) {
+            const h = Math.floor(Math.sin(x*0.4)*1 + Math.cos(z*0.4)*1) + 2;
+            for(let y=0; y<=h; y++) {
+                const b = new THREE.Mesh(geo, y===h?mats[0]:(y>h-2?mats[1]:mats[2]));
+                b.position.set(x, y, z); scene.add(b); blocks.push(b);
+            }
+        }
+    }
+    setupControls();
+    animate();
+}
+
+function setupControls() {
+    // 十字キーのイベント
+    const bindBtn = (id, key) => {
+        const el = document.getElementById(id);
+        el.addEventListener('touchstart', (e) => { e.preventDefault(); moveState[key] = 1; });
+        el.addEventListener('touchend', (e) => { e.preventDefault(); moveState[key] = 0; });
+    };
+    bindBtn('btn-up', 'forward'); bindBtn('btn-down', 'back');
+    bindBtn('btn-left', 'left'); bindBtn('btn-right', 'right');
+
+    // 視点移動と設置破壊
+    window.addEventListener('touchstart', e => {
+        for(let t of e.changedTouches) {
+            if(t.clientX > window.innerWidth/3) { // 画面中央より右側
+                if(lookTouchId === null) {
+                    lookTouchId = t.identifier;
+                    lastLookPos = { x: t.clientX, y: t.clientY };
+                    this.hT = setTimeout(() => { removeBlock(); this.moved=true; }, 500);
+                    this.moved = false;
+                }
+            }
+        }
+    }, {passive: false});
+
+    window.addEventListener('touchmove', e => {
+        for(let t of e.changedTouches) {
+            if(t.identifier === lookTouchId) {
+                yaw -= (t.clientX - lastLookPos.x) * 0.007;
+                pitch = Math.max(-1.5, Math.min(1.5, pitch - (t.clientY - lastLookPos.y) * 0.007));
+                camera.rotation.set(pitch, yaw, 0);
+                lastLookPos = { x: t.clientX, y: t.clientY };
+                if(Math.abs(t.clientX - lastLookPos.x) > 2) this.moved = true;
+            }
+        }
+    }, {passive: false});
+
+    window.addEventListener('touchend', e => {
+        for(let t of e.changedTouches) {
+            if(t.identifier === lookTouchId) {
+                clearTimeout(this.hT);
+                if(!this.moved) placeBlock();
+                lookTouchId = null;
+            }
+        }
+    });
+
+    document.getElementById('jump-btn').addEventListener('touchstart', e => { e.preventDefault(); if(isGrounded) vy = 0.22; });
+}
+
+function placeBlock() {
+    raycaster.setFromCamera({x:0, y:0.2}, camera);
+    const hits = raycaster.intersectObjects(blocks);
+    if(hits.length > 0 && hits[0].distance < 5) {
+        const p = hits[0].object.position.clone().add(hits[0].face.normal);
+        if(Math.abs(p.x-camera.position.x)<0.6 && Math.abs(p.z-camera.position.z)<0.6 && Math.abs(p.y-py)<1.2) return;
+        const b = new THREE.Mesh(new THREE.BoxGeometry(1,1,1), mats[selectedIdx]);
+        b.position.copy(p); scene.add(b); blocks.push(b);
+        if(selectedIdx === 3) setTimeout(() => explode(p.x, p.y, p.z), 2000);
+    }
+}
+
+function removeBlock() {
+    raycaster.setFromCamera({x:0, y:0.2}, camera);
+    const hits = raycaster.intersectObjects(blocks);
+    if(hits.length > 0 && hits[0].distance < 5 && hits[0].object.position.y !== 0) {
+        scene.remove(hits[0].object);
+        blocks = blocks.filter(b => b !== hits[0].object);
+    }
+}
+
+function explode(x, y, z) {
+    const cp = new THREE.Vector3(x,y,z);
+    blocks.filter(b => b.position.distanceTo(cp) < 2.5).forEach(b => {
+        scene.remove(b); blocks = blocks.filter(ob => ob !== b);
+    });
+}
+
+function animate() {
+    requestAnimationFrame(animate);
+    vy -= 0.015; py += vy;
+    isGrounded = false;
+    for(let b of blocks) {
+        if(Math.abs(camera.position.x - b.position.x) < 0.6 && Math.abs(camera.position.z - b.position.z) < 0.6) {
+            if(py >= b.position.y + 0.4 && py + vy <= b.position.y + 0.6) {
+                py = b.position.y + 0.5; vy = 0; isGrounded = true; break;
+            }
+        }
+    }
+
+    const s = 0.1;
+    const speedZ = moveState.forward - moveState.back;
+    const speedX = moveState.right - moveState.left;
+    const dx = (Math.sin(yaw) * speedZ + Math.cos(yaw) * speedX) * s;
+    const dz = (Math.cos(yaw) * speedZ - Math.sin(yaw) * speedX) * s;
+
+    let cx = true, cz = true;
+    for(let b of blocks) {
+        if(Math.abs(py+0.3 - b.position.y) < 0.4) {
+            if(Math.abs(camera.position.x + dx - b.position.x) < 0.7 && Math.abs(camera.position.z - b.position.z) < 0.7) cx = false;
+            if(Math.abs(camera.position.x - b.position.x) < 0.7 && Math.abs(camera.position.z + dz - b.position.z) < 0.7) cz = false;
+        }
+    }
+    if(cx) camera.position.x += dx;
+    if(cz) camera.position.z += dz;
+    camera.position.y = py + 1.2;
+    renderer.render(scene, camera);
+}
+init();
+</script>
+</body>
+</html>
